@@ -121,14 +121,32 @@ PioneerPLXCRSS12.modeColor = {
 };
 
 // End-of-track blink. On a turntable there is no on-deck play/cue LED to watch,
-// so when Mixxx' Pioneer cue mode is selected (the mode that blinks in the last
-// 30 s) we flash all pads + mode buttons for that deck as an eyes-off warning.
+// so when Mixxx' Pioneer cue mode is selected we flash all pads + mode buttons
+// of a playing deck during its last minute as an eyes-off warning. The closer
+// the end, the faster it blinks.
 PioneerPLXCRSS12.cueModePioneer = 1; // CueMode::Pioneer in src/engine/controls/cuecontrol.h
-PioneerPLXCRSS12.blinkIntervalMs = 500;
 PioneerPLXCRSS12.blinkColor = 0x2A; // red pad palette index while flashing
+// Blink stages, checked in order: the first stage whose limit is not exceeded
+// by the remaining (tempo-adjusted) time wins. Above the last limit: no blink.
+PioneerPLXCRSS12.blinkStages = [
+    {maxRemainingSeconds: 20, intervalMs: 150}, // critical
+    {maxRemainingSeconds: 30, intervalMs: 300},
+    {maxRemainingSeconds: 45, intervalMs: 500},
+    {maxRemainingSeconds: 60, intervalMs: 800},
+];
+PioneerPLXCRSS12.blinkTickMs = 50; // base tick, every stage interval is a multiple
 PioneerPLXCRSS12.blinkTimer = 0;
-PioneerPLXCRSS12.blinkPhase = false;
-PioneerPLXCRSS12.endOfTrackActive = {
+// Per deck: active stage interval (0 = not blinking), time since the last
+// toggle and the current on/off phase.
+PioneerPLXCRSS12.blinkIntervalMs = {
+    "[Channel1]": 0,
+    "[Channel2]": 0,
+};
+PioneerPLXCRSS12.blinkElapsedMs = {
+    "[Channel1]": 0,
+    "[Channel2]": 0,
+};
+PioneerPLXCRSS12.blinkOn = {
     "[Channel1]": false,
     "[Channel2]": false,
 };
@@ -161,8 +179,9 @@ PioneerPLXCRSS12.init = function() {
             engine.makeConnection(group, "hotcue_" + i + "_status", PioneerPLXCRSS12.hotcueStatusChanged);
             engine.makeConnection(group, "hotcue_" + i + "_color", PioneerPLXCRSS12.hotcueStatusChanged);
         }
-        engine.makeConnection(group, "end_of_track", PioneerPLXCRSS12.endOfTrackChanged);
-        PioneerPLXCRSS12.endOfTrackActive[group] = engine.getValue(group, "end_of_track") > 0;
+        engine.makeConnection(group, "time_remaining", PioneerPLXCRSS12.blinkInputChanged);
+        engine.makeConnection(group, "play", PioneerPLXCRSS12.blinkInputChanged);
+        engine.makeConnection(group, "cue_mode", PioneerPLXCRSS12.blinkInputChanged);
         PioneerPLXCRSS12.updateModeLeds(group);
         PioneerPLXCRSS12.updatePadLeds(group);
     });
@@ -217,76 +236,91 @@ PioneerPLXCRSS12.updateModeLeds = function(group) {
 };
 
 // ---------------------------------------------------------------------------
-// End-of-track blink (eyes-off warning for the last 30 s)
+// End-of-track blink (eyes-off warning during the last minute)
 // ---------------------------------------------------------------------------
 
-PioneerPLXCRSS12.endOfTrackChanged = function(value, group, _control) {
-    PioneerPLXCRSS12.endOfTrackActive[group] = value > 0;
+PioneerPLXCRSS12.blinkInputChanged = function(_value, _group, _control) {
     PioneerPLXCRSS12.updateBlinkState();
 };
 
-// A deck flashes only while it is in the last 30 s (end_of_track) AND the
-// on-screen Pioneer cue mode - the one that blinks - is selected for it.
-PioneerPLXCRSS12.deckShouldBlink = function(group) {
-    return PioneerPLXCRSS12.endOfTrackActive[group] &&
-        engine.getValue(group, "cue_mode") === PioneerPLXCRSS12.cueModePioneer;
+// Blink interval for a deck in ms, or 0 when it should not blink. Mirrors the
+// conditions of Mixxx' own end_of_track indicator (playing, track longer than
+// the warning window, inside the window) and additionally requires the
+// on-screen Pioneer cue mode - the one that blinks - for the deck.
+PioneerPLXCRSS12.deckBlinkIntervalMs = function(group) {
+    const stages = PioneerPLXCRSS12.blinkStages;
+    const warningWindowSeconds = stages[stages.length - 1].maxRemainingSeconds;
+    if (engine.getValue(group, "play") === 0 ||
+            engine.getValue(group, "cue_mode") !== PioneerPLXCRSS12.cueModePioneer ||
+            engine.getValue(group, "duration") <= warningWindowSeconds) {
+        return 0;
+    }
+    const remainingSeconds = engine.getValue(group, "time_remaining");
+    const stage = stages.find(function(candidate) {
+        return remainingSeconds <= candidate.maxRemainingSeconds;
+    });
+    return stage === undefined ? 0 : stage.intervalMs;
 };
 
-PioneerPLXCRSS12.anyDeckShouldBlink = function() {
-    return Object.keys(PioneerPLXCRSS12.padStatus).some(function(group) {
-        return PioneerPLXCRSS12.deckShouldBlink(group);
+// Re-evaluates the blink stage of every deck. A deck entering the window starts
+// "on" right away, a deck leaving it gets its normal LEDs back. The shared tick
+// timer only runs while at least one deck blinks. Idempotent, so it is safe to
+// call on every input change.
+PioneerPLXCRSS12.updateBlinkState = function() {
+    let anyBlinking = false;
+    Object.keys(PioneerPLXCRSS12.padStatus).forEach(function(group) {
+        const previousMs = PioneerPLXCRSS12.blinkIntervalMs[group];
+        const intervalMs = PioneerPLXCRSS12.deckBlinkIntervalMs(group);
+        PioneerPLXCRSS12.blinkIntervalMs[group] = intervalMs;
+        if (intervalMs > 0) {
+            anyBlinking = true;
+        }
+        if (intervalMs > 0 && previousMs === 0) {
+            PioneerPLXCRSS12.blinkOn[group] = true;
+            PioneerPLXCRSS12.blinkElapsedMs[group] = 0;
+            PioneerPLXCRSS12.renderBlink(group);
+        } else if (intervalMs === 0 && previousMs > 0) {
+            PioneerPLXCRSS12.updateModeLeds(group);
+            PioneerPLXCRSS12.updatePadLeds(group);
+        }
+    });
+    if (anyBlinking && PioneerPLXCRSS12.blinkTimer === 0) {
+        PioneerPLXCRSS12.blinkTimer = engine.beginTimer(
+            PioneerPLXCRSS12.blinkTickMs, PioneerPLXCRSS12.blinkTick);
+    } else if (!anyBlinking && PioneerPLXCRSS12.blinkTimer !== 0) {
+        engine.stopTimer(PioneerPLXCRSS12.blinkTimer);
+        PioneerPLXCRSS12.blinkTimer = 0;
+    }
+};
+
+// Advances every blinking deck by one tick and toggles it once its stage
+// interval has elapsed, so two decks can blink at different rates.
+PioneerPLXCRSS12.blinkTick = function() {
+    Object.keys(PioneerPLXCRSS12.padStatus).forEach(function(group) {
+        const intervalMs = PioneerPLXCRSS12.blinkIntervalMs[group];
+        if (intervalMs === 0) {
+            return;
+        }
+        PioneerPLXCRSS12.blinkElapsedMs[group] += PioneerPLXCRSS12.blinkTickMs;
+        if (PioneerPLXCRSS12.blinkElapsedMs[group] < intervalMs) {
+            return;
+        }
+        PioneerPLXCRSS12.blinkElapsedMs[group] = 0;
+        PioneerPLXCRSS12.blinkOn[group] = !PioneerPLXCRSS12.blinkOn[group];
+        PioneerPLXCRSS12.renderBlink(group);
     });
 };
 
-// Starts the blink timer when at least one deck needs it, stops it and restores
-// the normal LEDs when none does. Idempotent, so it is safe to call on any
-// end_of_track / init change.
-PioneerPLXCRSS12.updateBlinkState = function() {
-    const wanted = PioneerPLXCRSS12.anyDeckShouldBlink();
-    if (wanted && PioneerPLXCRSS12.blinkTimer === 0) {
-        PioneerPLXCRSS12.blinkPhase = true;
-        PioneerPLXCRSS12.renderBlink();
-        PioneerPLXCRSS12.blinkTimer = engine.beginTimer(
-            PioneerPLXCRSS12.blinkIntervalMs, PioneerPLXCRSS12.blinkTick);
-    } else if (!wanted && PioneerPLXCRSS12.blinkTimer !== 0) {
-        engine.stopTimer(PioneerPLXCRSS12.blinkTimer);
-        PioneerPLXCRSS12.blinkTimer = 0;
-        Object.keys(PioneerPLXCRSS12.padStatus).forEach(function(group) {
-            PioneerPLXCRSS12.updateModeLeds(group);
-            PioneerPLXCRSS12.updatePadLeds(group);
-        });
+// Renders the current blink phase of one deck: all 8 pads + the 4 mode buttons.
+PioneerPLXCRSS12.renderBlink = function(group) {
+    const on = PioneerPLXCRSS12.blinkOn[group];
+    const padStatus = PioneerPLXCRSS12.padStatus[group];
+    const deckStatus = PioneerPLXCRSS12.deckStatus[group];
+    for (let i = 0; i < 8; i++) {
+        midi.sendShortMsg(padStatus, i, on ? PioneerPLXCRSS12.blinkColor : 0x00);
     }
-};
-
-PioneerPLXCRSS12.blinkTick = function() {
-    // Re-check here too so a mid-track cue-mode change stops the blink cleanly.
-    if (!PioneerPLXCRSS12.anyDeckShouldBlink()) {
-        PioneerPLXCRSS12.updateBlinkState();
-        return;
-    }
-    PioneerPLXCRSS12.blinkPhase = !PioneerPLXCRSS12.blinkPhase;
-    PioneerPLXCRSS12.renderBlink();
-};
-
-// Renders one blink frame. A deck in the warning zone flashes all 8 pads + the
-// 4 mode buttons; any other deck keeps its normal LEDs so a second, non-ending
-// track still shows its cues.
-PioneerPLXCRSS12.renderBlink = function() {
-    const on = PioneerPLXCRSS12.blinkPhase;
-    Object.keys(PioneerPLXCRSS12.padStatus).forEach(function(group) {
-        if (!PioneerPLXCRSS12.deckShouldBlink(group)) {
-            PioneerPLXCRSS12.updateModeLeds(group);
-            PioneerPLXCRSS12.updatePadLeds(group);
-            return;
-        }
-        const padStatus = PioneerPLXCRSS12.padStatus[group];
-        const deckStatus = PioneerPLXCRSS12.deckStatus[group];
-        for (let i = 0; i < 8; i++) {
-            midi.sendShortMsg(padStatus, i, on ? PioneerPLXCRSS12.blinkColor : 0x00);
-        }
-        Object.keys(PioneerPLXCRSS12.modeForNote).forEach(function(note) {
-            midi.sendShortMsg(deckStatus, parseInt(note, 10), on ? 0x7F : 0x00);
-        });
+    Object.keys(PioneerPLXCRSS12.modeForNote).forEach(function(note) {
+        midi.sendShortMsg(deckStatus, parseInt(note, 10), on ? 0x7F : 0x00);
     });
 };
 
